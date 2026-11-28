@@ -242,6 +242,7 @@ class SelfUpdater:
             "stage": "idle", "current": config.version, "latest": None, "notes": None, "size": None,
             "published_at": None, "progress": None, "message": MSG_IDLE, "checked_at": None, "can_apply": False,
         }
+        self._kept_ready: tuple[dict[str, Any], dict[str, Any], str] | None = None  # see _claim_check()
 
     # --- status --------------------------------------------------------------------------------------
     def status(self) -> dict:
@@ -369,18 +370,27 @@ class SelfUpdater:
 
     # --- check ---------------------------------------------------------------------------------------
     def check_background(self) -> None:
-        if self.status()["stage"] == "downloading" or not self._begin("check"):
+        if not self._claim_check():
             return
-        self._set(stage="checking", message=MSG_CHECKING, progress=None)
         threading.Thread(target=self._run, args=(self._do_check,), name="selfupdate-check", daemon=True).start()
 
     def check(self) -> dict:
         """Blocking check; a second call while one runs (or a download) returns the current status."""
-        if self.status()["stage"] == "downloading" or not self._begin("check"):
+        if not self._claim_check():
             return self.status()
-        self._set(stage="checking", message=MSG_CHECKING, progress=None)
         self._run(self._do_check)
         return self.status()
+
+    def _claim_check(self) -> bool:
+        """Take the one operation slot and publish `checking`. A verified update that waits for the restart is
+        remembered, so a check that fails on the network (offline, GitHub limit) gives it back unchanged."""
+        if self.status()["stage"] == "downloading" or not self._begin("check"):
+            return False
+        with self._lock:
+            ready = self._status["stage"] == "ready" and self._release is not None and self._expected_sha
+            self._kept_ready = (dict(self._status), self._release, self._expected_sha) if ready else None
+        self._set(stage="checking", message=MSG_CHECKING, progress=None)
+        return True
 
     def _run(self, fn: Callable[[], None]) -> None:
         try:
@@ -394,10 +404,16 @@ class SelfUpdater:
             self._end()
 
     def _do_check(self) -> None:
+        kept, self._kept_ready = self._kept_ready, None
         self._release = None
         try:
             self._check_release()
         except _Fail as exc:
+            if kept is not None and str(exc) in (MSG_OFFLINE, MSG_LIMIT):
+                status, self._release, self._expected_sha = kept
+                self.log.warning("self-update: %s; the downloaded update stays ready", exc)
+                self._set(**status)
+                return
             self._release = None
             self._fail(str(exc), latest=None, notes=None, size=None, published_at=None)
 
